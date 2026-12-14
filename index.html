@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CAM 刀具路徑 Toolpath Generation</title>
+<style>
+:root{--bg:#f3f5f8;--card:#fff;--ink:#1a2433;--mut:#5a6a7d;--acc:#1457c8;--acc2:#e07b24;--line:#d9e1ec}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI","Noto Sans TC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header{background:linear-gradient(135deg,#0a2c5e,#1457c8 60%,#3d8bdb);color:#fff;padding:22px 16px 18px}
+header h1{margin:0;font-size:1.45rem}header p{margin:6px 0 0;opacity:.92;font-size:.92rem;max-width:780px}
+main{max-width:980px;margin:0 auto;padding:14px 12px 30px;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;box-shadow:0 1px 4px rgba(15,40,80,.06)}
+.card h2{margin:0 0 10px;font-size:1.05rem}
+.grid{display:grid;gap:10px}@media(min-width:720px){.grid2{grid-template-columns:1fr 1fr}}
+label.ctl{display:block;font-size:.86rem;color:var(--mut)}label.ctl b{color:var(--ink);float:right;font-variant-numeric:tabular-nums}
+input[type=range]{width:100%;accent-color:var(--acc);margin:4px 0 2px}
+select,button{font:inherit;border-radius:9px;border:1px solid var(--line);padding:8px 12px;background:#fff;color:var(--ink)}
+button{cursor:pointer;background:var(--acc);color:#fff;border-color:var(--acc);font-weight:600}
+button.ghost{background:#fff;color:var(--acc)}
+.btnrow{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
+.kpis{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}@media(min-width:720px){.kpis{grid-template-columns:repeat(4,1fr)}}
+.kpi{background:#edf3fc;border:1px solid var(--line);border-radius:12px;padding:10px 12px}
+.kpi .v{font-size:1.22rem;font-weight:700;font-variant-numeric:tabular-nums}.kpi .k{font-size:.78rem;color:var(--mut)}
+canvas{width:100%;height:auto;display:block;background:#fbfcfe;border:1px solid var(--line);border-radius:12px;touch-action:manipulation}
+pre{background:#0e1a2b;color:#cfe6ff;border-radius:12px;padding:12px;overflow:auto;font-size:.78rem;max-height:300px;line-height:1.45}
+.note{font-size:.85rem;color:var(--mut)}
+footer{max-width:980px;margin:0 auto;padding:0 16px 28px;font-size:.8rem;color:var(--mut)}
+code{background:#edf3fc;padding:1px 5px;border-radius:5px}
+</style>
+</head>
+<body>
+<header>
+<h1>🛠️ CAM 刀具路徑 Toolpath Generation</h1>
+<p>口袋清角（pocket clearing）刀路生成：把口袋輪廓向內<strong>偏移（polygon offsetting）</strong>刀具半徑得到刀心可達區，再以等距輪廓（contour-parallel）或往復掃描（zigzag，掃描線與多邊形裁剪）填滿，最後輸出可讀的 G-code。</p>
+</header>
+<main>
+<section class="card">
+<h2>🎛️ 加工參數</h2>
+<div class="grid grid2">
+<div>
+<label class="ctl">口袋形狀
+<select id="inShape" style="width:100%;margin-top:4px">
+<option value="rect">矩形 120×80</option>
+<option value="lshape">L 形（凹多邊形）</option>
+<option value="circle">圓形口袋 Ø100（64 邊形近似）</option>
+<option value="hex">六角形</option>
+<option value="star">星形（凹多邊形）</option>
+<option value="custom">自訂（點畫布加頂點）</option>
+</select></label>
+<label class="ctl">清角策略
+<select id="inStrategy" style="width:100%;margin-top:4px">
+<option value="contour">等距輪廓 Contour-parallel</option>
+<option value="zigzag">往復掃描 Zigzag</option>
+<option value="both">Zigzag + 精修輪廓</option>
+</select></label>
+<label class="ctl">刀具直徑（mm） <b id="vTool">10</b><input type="range" id="inTool" min="2" max="24" step="1" value="10"></label>
+<label class="ctl">步距 Step-over（% 刀徑） <b id="vStep">60%</b><input type="range" id="inStep" min="15" max="95" step="5" value="60"></label>
+</div>
+<div>
+<label class="ctl">進給 Feed（mm/min） <b id="vFeed">1200</b><input type="range" id="inFeed" min="200" max="4000" step="100" value="1200"></label>
+<label class="ctl">口袋深度（mm） <b id="vDepth">6</b><input type="range" id="inDepth" min="1" max="20" step="1" value="6"></label>
+<label class="ctl">每層切深（mm） <b id="vAp">3</b><input type="range" id="inAp" min="0.5" max="8" step="0.5" value="3"></label>
+<label class="ctl">主軸轉速（rpm） <b id="vRpm">12000</b><input type="range" id="inRpm" min="3000" max="24000" step="1000" value="12000"></label>
+</div>
+</div>
+<div class="btnrow">
+<button type="button" id="btnPlay">▶ 播放刀路動畫</button>
+<button type="button" class="ghost" id="btnClearCustom">清除自訂頂點</button>
+<span class="note" id="customInfo"></span>
+</div>
+<p class="note">偏移演算法：每條邊沿內法線平移 d，相鄰偏移直線求交得新頂點（miter join）；再驗證新多邊形——面積符號、邊方向未反轉、頂點到原邊界距離 ≥ d、無自交——任一失敗即判定該層偏移已塌陷（collapse）並停止生成更內層。這是教學版的穩健性檢查；工業 CAM 還需處理圓弧連接與自交裁剪（Voronoi／布林運算）。</p>
+</section>
+
+<section class="card">
+<h2>🗺️ 刀路預覽（單位 mm）</h2>
+<div class="kpis">
+<div class="kpi"><div class="v" id="kLen">—</div><div class="k">切削路徑長（單層，mm）</div></div>
+<div class="kpi"><div class="v" id="kTime">—</div><div class="k">估計加工時間（全深，min）</div></div>
+<div class="kpi"><div class="v" id="kRings">—</div><div class="k">輪廓層數／掃描線段數</div></div>
+<div class="kpi"><div class="v" id="kCov">—</div><div class="k">口袋面積（mm²）</div></div>
+</div>
+<p class="note" id="warn"></p>
+<canvas id="cv" width="920" height="560" aria-label="刀具路徑預覽"></canvas>
+<p class="note">深藍：口袋邊界；橘：刀心路徑；紅圈：目前刀具位置（播放時）。自訂模式下點畫布新增頂點（≥3 點自動成形，順序即多邊形順序）。</p>
+</section>
+
+<section class="card">
+<h2>📄 G-code 輸出</h2>
+<div class="btnrow"><button type="button" class="ghost" id="btnCopy">複製 G-code</button><span class="note" id="copyInfo"></span></div>
+<pre id="gcode"></pre>
+<p class="note">G21 公制、G90 絕對座標、G17 XY 平面；每層先抬刀至安全高度 Z5、快速定位、下刀進給至該層深度，再逐段 G1 切削。座標原點在口袋中心。</p>
+</section>
+</main>
+<footer>免責聲明：本網站為非營利教育用途之教學模型，產生的 G-code 未經任何 CNC 機台驗證，請勿直接用於實際加工；實際加工前務必以專業 CAM 軟體與機台模擬確認。</footer>
+
+<script>
+"use strict";
+/* ---------- Geometry ---------- */
+function signedArea(poly){
+  var a=0;for(var i=0;i<poly.length;i++){var p=poly[i],q=poly[(i+1)%poly.length];a+=p[0]*q[1]-q[0]*p[1];}
+  return a/2;
+}
+function ensureCCW(poly){return signedArea(poly)<0?poly.slice().reverse():poly.slice();}
+function pointSegDist(p,a,b){
+  var dx=b[0]-a[0],dy=b[1]-a[1],L2=dx*dx+dy*dy;
+  var t=L2===0?0:Math.max(0,Math.min(1,((p[0]-a[0])*dx+(p[1]-a[1])*dy)/L2));
+  var x=a[0]+t*dx,y=a[1]+t*dy;return Math.hypot(p[0]-x,p[1]-y);
+}
+function distToBoundary(p,poly){
+  var m=Infinity;for(var i=0;i<poly.length;i++)
+    m=Math.min(m,pointSegDist(p,poly[i],poly[(i+1)%poly.length]));
+  return m;
+}
+function pointInPolygon(p,poly){
+  var inside=false;
+  for(var i=0,j=poly.length-1;i<poly.length;j=i++){
+    var xi=poly[i][0],yi=poly[i][1],xj=poly[j][0],yj=poly[j][1];
+    if(((yi>p[1])!==(yj>p[1]))&&(p[0]<(xj-xi)*(p[1]-yi)/(yj-yi)+xi))inside=!inside;
+  }
+  return inside;
+}
+function segIntersect(a,b,c,d){
+  function cr(o,p,q){return (p[0]-o[0])*(q[1]-o[1])-(p[1]-o[1])*(q[0]-o[0]);}
+  var d1=cr(c,d,a),d2=cr(c,d,b),d3=cr(a,b,c),d4=cr(a,b,d);
+  return ((d1>0)!==(d2>0))&&((d3>0)!==(d4>0));
+}
+function selfIntersects(poly){
+  var n=poly.length;
+  for(var i=0;i<n;i++)for(var j=i+2;j<n;j++){
+    if(i===0&&j===n-1)continue;
+    if(segIntersect(poly[i],poly[(i+1)%n],poly[j],poly[(j+1)%n]))return true;
+  }
+  return false;
+}
+/* Inward offset by d (d>0 shrinks). Returns null when the offset collapses. */
+function offsetPolygon(polyIn,d){
+  var poly=ensureCCW(polyIn),n=poly.length;
+  if(n<3||d<0)return null;
+  if(d===0)return poly.map(function(p){return p.slice();});
+  var lines=[]; /* {px,py,dx,dy} offset edge lines, inward normal = left of CCW edge */
+  for(var i=0;i<n;i++){
+    var a=poly[i],b=poly[(i+1)%n];
+    var dx=b[0]-a[0],dy=b[1]-a[1],L=Math.hypot(dx,dy);
+    if(L<1e-9)return null;
+    dx/=L;dy/=L;
+    lines.push({px:a[0]-dy*d,py:a[1]+dx*d,dx:dx,dy:dy});
+  }
+  var out=[];
+  for(var v=0;v<n;v++){
+    var l1=lines[(v+n-1)%n],l2=lines[v];
+    var den=l1.dx*l2.dy-l1.dy*l2.dx;
+    if(Math.abs(den)<1e-12){out.push([l2.px,l2.py]);continue;}
+    var t=((l2.px-l1.px)*l2.dy-(l2.py-l1.py)*l2.dx)/den;
+    out.push([l1.px+t*l1.dx,l1.py+t*l1.dy]);
+  }
+  /* validation: collapse detection */
+  if(signedArea(out)<=1e-9)return null;
+  for(var e=0;e<n;e++){
+    var oa=poly[e],ob=poly[(e+1)%n],na=out[e],nb=out[(e+1)%n];
+    var dot=(ob[0]-oa[0])*(nb[0]-na[0])+(ob[1]-oa[1])*(nb[1]-na[1]);
+    if(dot<=1e-9)return null;                    /* edge reversed / vanished */
+    if(distToBoundary(na,poly)<d-1e-6)return null;
+    if(!pointInPolygon(na,poly)&&distToBoundary(na,poly)>1e-6)return null;
+  }
+  if(selfIntersects(out))return null;
+  return out;
+}
+/* Successive contour rings: offsets at r, r+step, r+2step, ... */
+function contourRings(poly,toolR,step){
+  var rings=[],d=toolR;
+  for(var k=0;k<200;k++){
+    var ring=offsetPolygon(poly,d);
+    if(!ring)break;
+    rings.push(ring);d+=step;
+  }
+  return rings;
+}
+/* Zigzag: horizontal scanlines clipped against the tool-centre region. */
+function zigzagSegments(region,step){
+  if(!region||region.length<3)return [];
+  var ys=region.map(function(p){return p[1];});
+  var yMin=Math.min.apply(null,ys),yMax=Math.max.apply(null,ys);
+  var segs=[],row=0;
+  for(var y=yMin+step/2;y<=yMax-1e-9;y+=step,row++){
+    var xs=[];
+    for(var i=0;i<region.length;i++){
+      var a=region[i],b=region[(i+1)%region.length];
+      if((a[1]<=y&&b[1]>y)||(b[1]<=y&&a[1]>y)){
+        xs.push(a[0]+(y-a[1])*(b[0]-a[0])/(b[1]-a[1]));
+      }
+    }
+    xs.sort(function(u,v){return u-v;});
+    var rowSegs=[];
+    for(var j=0;j+1<xs.length;j+=2)
+      if(xs[j+1]-xs[j]>1e-6)rowSegs.push([[xs[j],y],[xs[j+1],y]]);
+    if(row%2===1){rowSegs.reverse();rowSegs=rowSegs.map(function(s){return [s[1],s[0]];});}
+    segs=segs.concat(rowSegs);
+  }
+  return segs;
+}
+function pathLengthOfPolylines(lines,closedFlags){
+  var L=0;
+  lines.forEach(function(line,li){
+    for(var i=1;i<line.length;i++)L+=Math.hypot(line[i][0]-line[i-1][0],line[i][1]-line[i-1][1]);
+    if(closedFlags&&closedFlags[li]&&line.length>2)
+      L+=Math.hypot(line[0][0]-line[line.length-1][0],line[0][1]-line[line.length-1][1]);
+  });
+  return L;
+}
+/* Build toolpath: returns {polylines, closed, length, rings, segments, region} */
+function generateToolpath(poly,opts){
+  var toolR=opts.toolDia/2, step=Math.max(0.1,opts.toolDia*opts.stepPct/100);
+  var region=offsetPolygon(poly,toolR);
+  var lines=[],closed=[],rings=0,segCount=0;
+  if(!region)return {polylines:[],closed:[],length:0,rings:0,segments:0,region:null,step:step};
+  if(opts.strategy==="contour"||opts.strategy==="both"){
+    var rr=contourRings(poly,toolR,step);
+    if(opts.strategy==="contour"){rings=rr.length;rr.forEach(function(r){lines.push(r);closed.push(true);});}
+  }
+  if(opts.strategy==="zigzag"||opts.strategy==="both"){
+    var segs=zigzagSegments(region,step);
+    segCount=segs.length;
+    segs.forEach(function(s){lines.push(s);closed.push(false);});
+    if(opts.strategy==="both"){lines.push(region);closed.push(true);rings=1;}
+  }
+  return {polylines:lines,closed:closed,length:pathLengthOfPolylines(lines,closed),
+    rings:rings,segments:segCount,region:region,step:step};
+}
+function generateGcode(tp,opts){
+  var passes=Math.max(1,Math.ceil(opts.depth/opts.ap-1e-9));
+  var out=["(TOOLPATH-CAM TEACHING OUTPUT - VERIFY BEFORE MACHINING)",
+    "G21 G90 G17 G40 G49 G80","M3 S"+Math.round(opts.rpm)];
+  function f(x){return (Math.round(x*1000)/1000).toFixed(3);}
+  for(var pass=1;pass<=passes;pass++){
+    var z=-Math.min(opts.depth,pass*opts.ap);
+    out.push("(PASS "+pass+" Z"+f(z)+")");
+    tp.polylines.forEach(function(line,li){
+      if(!line.length)return;
+      out.push("G0 Z5.000");
+      out.push("G0 X"+f(line[0][0])+" Y"+f(line[0][1]));
+      out.push("G1 Z"+f(z)+" F"+Math.round(opts.feed*0.4));
+      for(var i=1;i<line.length;i++)
+        out.push("G1 X"+f(line[i][0])+" Y"+f(line[i][1])+" F"+Math.round(opts.feed));
+      if(tp.closed[li])
+        out.push("G1 X"+f(line[0][0])+" Y"+f(line[0][1])+" F"+Math.round(opts.feed));
+    });
+  }
+  out.push("G0 Z5.000","M5","M30");
+  return out.join("\n");
+}
+/* ---------- Shapes ---------- */
+function shapePolygon(name,custom){
+  if(name==="rect")return [[-60,-40],[60,-40],[60,40],[-60,40]];
+  if(name==="lshape")return [[-60,-45],[60,-45],[60,-5],[0,-5],[0,45],[-60,45]];
+  if(name==="hex"){var h=[];for(var i=0;i<6;i++){var a=Math.PI/3*i+Math.PI/6;h.push([55*Math.cos(a),55*Math.sin(a)]);}return h;}
+  if(name==="circle"){var c=[];for(var j=0;j<64;j++){var t=2*Math.PI*j/64;c.push([50*Math.cos(t),50*Math.sin(t)]);}return c;}
+  if(name==="star"){var s=[];for(var k=0;k<10;k++){var r=k%2?26:58,a2=Math.PI/5*k-Math.PI/2;s.push([r*Math.cos(a2),r*Math.sin(a2)]);}return s;}
+  if(name==="custom")return (custom&&custom.length>=3)?custom.map(function(p){return p.slice();}):null;
+  return null;
+}
+/* ---------- UI ---------- */
+function $(id){return document.getElementById(id);}
+var customPts=[],anim={playing:false,t0:0,raf:0};
+var VIEW={scale:3.4,cx:460,cy:280};
+function ctxOf(id){var c=$(id);if(!c||!c.getContext)return null;
+  try{return c.getContext("2d");}catch(e){return null;}}
+function readOpts(){
+  return {shape:$("inShape").value,strategy:$("inStrategy").value,
+    toolDia:+$("inTool").value,stepPct:+$("inStep").value,feed:+$("inFeed").value,
+    depth:+$("inDepth").value,ap:+$("inAp").value,rpm:+$("inRpm").value};
+}
+var lastTP=null,lastPoly=null,lastOpts=null;
+function draw(progress){
+  var ctx=ctxOf("cv");if(!ctx||!lastPoly)return;
+  ctx.clearRect(0,0,920,560);
+  /* grid every 20mm */
+  ctx.strokeStyle="#e6edf5";ctx.lineWidth=1;
+  for(var gx=-120;gx<=120;gx+=20){ctx.beginPath();ctx.moveTo(VIEW.cx+gx*VIEW.scale,0);ctx.lineTo(VIEW.cx+gx*VIEW.scale,560);ctx.stroke();}
+  for(var gy=-80;gy<=80;gy+=20){ctx.beginPath();ctx.moveTo(0,VIEW.cy+gy*VIEW.scale);ctx.lineTo(920,VIEW.cy+gy*VIEW.scale);ctx.stroke();}
+  function X(p){return [VIEW.cx+p[0]*VIEW.scale,VIEW.cy-p[1]*VIEW.scale];}
+  function strokePoly(poly,close,color,width){
+    ctx.strokeStyle=color;ctx.lineWidth=width;ctx.beginPath();
+    poly.forEach(function(p,i){var s=X(p);if(i===0)ctx.moveTo(s[0],s[1]);else ctx.lineTo(s[0],s[1]);});
+    if(close)ctx.closePath();ctx.stroke();
+  }
+  ctx.fillStyle="rgba(20,87,200,.07)";ctx.beginPath();
+  lastPoly.forEach(function(p,i){var s=X(p);if(i===0)ctx.moveTo(s[0],s[1]);else ctx.lineTo(s[0],s[1]);});
+  ctx.closePath();ctx.fill();
+  strokePoly(lastPoly,true,"#0a2c5e",2.5);
+  if(lastTP){
+    var total=lastTP.length,budget=(progress==null?total:progress*total),done=0,toolPos=null;
+    lastTP.polylines.forEach(function(line,li){
+      var pts=line.slice();if(lastTP.closed[li])pts.push(line[0]);
+      ctx.strokeStyle="#e07b24";ctx.lineWidth=1.6;ctx.beginPath();
+      var started=false;
+      for(var i=1;i<pts.length;i++){
+        var segL=Math.hypot(pts[i][0]-pts[i-1][0],pts[i][1]-pts[i-1][1]);
+        if(done+segL<=budget){
+          var a=X(pts[i-1]),b=X(pts[i]);
+          if(!started){ctx.moveTo(a[0],a[1]);started=true;}
+          ctx.lineTo(b[0],b[1]);done+=segL;toolPos=pts[i];
+        }else if(done<budget&&segL>0){
+          var t=(budget-done)/segL;
+          var mid=[pts[i-1][0]+t*(pts[i][0]-pts[i-1][0]),pts[i-1][1]+t*(pts[i][1]-pts[i-1][1])];
+          var a2=X(pts[i-1]),m2=X(mid);
+          if(!started)ctx.moveTo(a2[0],a2[1]);
+          ctx.lineTo(m2[0],m2[1]);done=budget;toolPos=mid;
+        }
+      }
+      ctx.stroke();
+    });
+    if(toolPos&&progress!=null&&progress<1){
+      var s=X(toolPos);
+      ctx.strokeStyle="#b3261e";ctx.lineWidth=2;ctx.beginPath();
+      ctx.arc(s[0],s[1],Math.max(3,lastOpts.toolDia/2*VIEW.scale),0,7);ctx.stroke();
+      ctx.fillStyle="#b3261e";ctx.beginPath();ctx.arc(s[0],s[1],2.5,0,7);ctx.fill();
+    }
+  }
+  if(lastOpts&&lastOpts.shape==="custom"){
+    ctx.fillStyle="#1457c8";
+    customPts.forEach(function(p){var s=X(p);ctx.beginPath();ctx.arc(s[0],s[1],4,0,7);ctx.fill();});
+  }
+}
+function render(){
+  var o=readOpts();lastOpts=o;
+  $("vTool").textContent=o.toolDia;$("vStep").textContent=o.stepPct+"%";
+  $("vFeed").textContent=o.feed;$("vDepth").textContent=o.depth;
+  $("vAp").textContent=o.ap;$("vRpm").textContent=o.rpm;
+  var poly=shapePolygon(o.shape,customPts);
+  $("customInfo").textContent=o.shape==="custom"?
+    ("自訂頂點 "+customPts.length+" 個"+(customPts.length<3?"（再點 "+(3-customPts.length)+" 個）":"")):"";
+  if(!poly){
+    lastPoly=null;lastTP=null;
+    $("kLen").textContent="—";$("kTime").textContent="—";$("kRings").textContent="—";$("kCov").textContent="—";
+    $("warn").textContent="自訂模式：請在畫布上點至少 3 個頂點。";
+    $("gcode").textContent="(no polygon yet)";
+    var ctx=ctxOf("cv");if(ctx)ctx.clearRect(0,0,920,560);
+    return null;
+  }
+  lastPoly=ensureCCW(poly);
+  var tp=generateToolpath(lastPoly,o);lastTP=tp;
+  var passes=Math.max(1,Math.ceil(o.depth/o.ap-1e-9));
+  $("kLen").textContent=Math.round(tp.length).toLocaleString("en-US");
+  $("kTime").textContent=(tp.length*passes/o.feed).toFixed(2);
+  $("kRings").textContent=o.strategy==="zigzag"?tp.segments+" 段":
+    (o.strategy==="both"?tp.segments+" 段 + 1 輪廓":tp.rings+" 層");
+  $("kCov").textContent=Math.round(Math.abs(signedArea(lastPoly))).toLocaleString("en-US");
+  $("warn").textContent=!tp.region?
+    "⚠️ 刀具太大：向內偏移刀具半徑後口袋已塌陷，無刀心可達區。請換小刀或放大口袋。":
+    (tp.length===0?"⚠️ 未生成任何路徑。":"");
+  $("gcode").textContent=generateGcode(tp,o);
+  draw(null);
+  return tp;
+}
+["inShape","inStrategy","inTool","inStep","inFeed","inDepth","inAp","inRpm"].forEach(function(id){
+  $(id).addEventListener("input",render);$(id).addEventListener("change",render);
+});
+$("btnClearCustom").addEventListener("click",function(){customPts=[];render();});
+$("cv").addEventListener("click",function(ev){
+  if($("inShape").value!=="custom")return;
+  var c=$("cv"),rect=c.getBoundingClientRect?c.getBoundingClientRect():{left:0,top:0,width:920,height:560};
+  var sx=920/(rect.width||920),sy=560/(rect.height||560);
+  var px=(ev.clientX-rect.left)*sx,py=(ev.clientY-rect.top)*sy;
+  customPts.push([Math.round((px-VIEW.cx)/VIEW.scale),Math.round((VIEW.cy-py)/VIEW.scale)]);
+  render();
+});
+$("btnCopy").addEventListener("click",function(){
+  var txt=$("gcode").textContent;
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(txt).then(function(){$("copyInfo").textContent="已複製 "+txt.split("\n").length+" 行";},
+      function(){$("copyInfo").textContent="複製失敗，請手動選取";});
+  }else $("copyInfo").textContent="此環境不支援剪貼簿，請手動選取";
+});
+$("btnPlay").addEventListener("click",function(){
+  if(anim.playing){anim.playing=false;$("btnPlay").textContent="▶ 播放刀路動畫";draw(null);return;}
+  if(typeof requestAnimationFrame!=="function")return;
+  anim.playing=true;anim.t0=performance.now();
+  $("btnPlay").textContent="⏸ 停止";
+  var dur=6000;
+  function frame(now){
+    if(!anim.playing)return;
+    var t=Math.min(1,(now-anim.t0)/dur);
+    draw(t);
+    if(t<1)anim.raf=requestAnimationFrame(frame);
+    else{anim.playing=false;$("btnPlay").textContent="▶ 播放刀路動畫";draw(null);}
+  }
+  anim.raf=requestAnimationFrame(frame);
+});
+render();
+window.__app={signedArea:signedArea,ensureCCW:ensureCCW,offsetPolygon:offsetPolygon,
+  contourRings:contourRings,zigzagSegments:zigzagSegments,generateToolpath:generateToolpath,
+  generateGcode:generateGcode,shapePolygon:shapePolygon,pointInPolygon:pointInPolygon,
+  distToBoundary:distToBoundary,render:render,
+  getCustom:function(){return customPts;},setCustom:function(p){customPts=p;}};
+</script>
+</body>
+</html>
